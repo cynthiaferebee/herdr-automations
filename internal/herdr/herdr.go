@@ -347,8 +347,28 @@ func (c Client) NotificationShow(title, body string, sound Sound) error {
 }
 
 // PaneRun executes a shell command in a pane (used to delegate to hwf).
+// `herdr pane run <pane> <command>...` joins positional args with spaces and
+// sends the resulting line straight to the pane's shell without quoting, so
+// argv elements with whitespace or shell metacharacters are POSIX-quoted first.
 func (c Client) PaneRun(paneID string, command ...string) error {
-	return c.run(nil, append([]string{"pane", "run", paneID}, command...)...)
+	quoted := make([]string, len(command))
+	for i, arg := range command {
+		quoted[i] = shellQuoteArg(arg)
+	}
+	return c.run(nil, "pane", "run", paneID, strings.Join(quoted, " "))
+}
+
+func shellQuoteArg(s string) string {
+	if s == "" {
+		return "''"
+	}
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '-' || r == '_' || r == '.' || r == '/' || r == ':' || r == '@' || r == '=') {
+			return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+		}
+	}
+	return s
 }
 
 // PaneRead returns the pane's recent terminal output. A pane is the only
