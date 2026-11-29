@@ -212,3 +212,19 @@ func TestAnErrorFromABoundClientIsLabelledByTheCommandNotTheSession(t *testing.T
 		t.Fatalf("got %q, want %q", err.Error(), want)
 	}
 }
+
+func TestPaneRunShellQuotesCommandArgv(t *testing.T) {
+	args := fakeHerdr(t, `{"result":{}}`)
+	script := "hwf run 'ticketmaster'; printf '\\nHWF-123:%d\\n' $?"
+	if err := (Client{}).PaneRun("w3G:p1", "sh", "-c", script); err != nil {
+		t.Fatal(err)
+	}
+	got := readArgs(t, args)
+	want := []string{
+		"pane", "run", "w3G:p1",
+		`sh -c 'hwf run '\''ticketmaster'\''; printf '\''\nHWF-123:%d\n'\'' $?'`,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("args = %q, want %q", got, want)
+	}
+}
