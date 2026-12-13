@@ -397,8 +397,8 @@ func TestTemplateNeedsTheHCBackendAndNoAgent(t *testing.T) {
 		{"hc", "", ""},
 		{"auto", "", "template requires backend: hc"},
 		{"herdr", "", "template requires backend: hc"},
-		{"hc", "\n    agent: codex", "template replaces agent and model"},
-		{"hc", "\n    model: opus", "template replaces agent and model"},
+		{"hc", "\n    agent: codex", "template replaces agent, model and fallback_models"},
+		{"hc", "\n    model: opus", "template replaces agent, model and fallback_models"},
 	}
 	for _, c := range cases {
 		withConfig(t, "backend: "+c.backend+"\nautomations:"+entry(c.extra)+"\n")

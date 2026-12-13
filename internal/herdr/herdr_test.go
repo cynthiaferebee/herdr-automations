@@ -1,6 +1,7 @@
 package herdr
 
 import (
+	"reflect"
 	"errors"
 	"testing"
 )
