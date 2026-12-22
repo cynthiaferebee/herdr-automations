@@ -2,6 +2,8 @@ package host
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -527,5 +529,215 @@ func TestSingleModelFailureIsNotRewrapped(t *testing.T) {
 	err := agentWorkWith(ops, a).do(Session{PaneID: "p"}, time.Minute)
 	if err == nil || strings.Contains(err.Error(), "models tried") {
 		t.Fatalf("got %v, want the plain start error", err)
+	}
+}
+
+// ── inspecting settled agent outcomes ───────────────────────────────
+
+func writeSessionJSONL(t *testing.T, lines ...string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// Reproduces the 2026-12-17 claude-unload incident: pi stalled in ACP with zero
+// tool calls and returned to idle. await must fail with the assistant error
+// instead of silently returning nil.
+func TestAwaitFailsOnPiSessionAssistantError(t *testing.T) {
+	sess := writeSessionJSONL(t,
+		`{"type":"message","id":"u1","message":{"role":"user","content":[{"type":"text","text":"run cleanup"}]}}`,
+		`{"type":"custom_message","customType":"herdr-threads","content":"hook"}`,
+		`{"type":"message","id":"a1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"planning"}],"stopReason":"error","errorMessage":"ACP stalled for 5m with no output"}}`,
+	)
+	ops := &fakeOps{
+		agentWait: func(string, time.Duration) error { return nil },
+		agentGet: func(string) (herdr.AgentInfo, error) {
+			return herdr.AgentInfo{
+				Kind:    "pi",
+				Status:  "idle",
+				Session: herdr.AgentSession{Agent: "pi", Kind: "path", Source: "herdr:pi", Value: sess},
+			}, nil
+		},
+	}
+
+	err := agentWorkWith(ops, config.Automation{Name: "claude-unload", Agent: "pi"}).await(Session{PaneID: "w47:p1"}, time.Minute)
+	if err == nil {
+		t.Fatal("want assistant error reported, got nil (false green)")
+	}
+	if !strings.Contains(err.Error(), "ACP stalled for 5m with no output") {
+		t.Fatalf("error = %q, want ACP stall reason preserved", err.Error())
+	}
+}
+
+func TestAwaitFailsOnPiSessionAbortedTurn(t *testing.T) {
+	sess := writeSessionJSONL(t,
+		`{"type":"message","id":"u1","message":{"role":"user","content":[{"type":"text","text":"go"}]}}`,
+		`{"type":"message","id":"a1","message":{"role":"assistant","content":[],"stopReason":"aborted","errorMessage":"provider disconnected"}}`,
+	)
+	ops := &fakeOps{
+		agentWait: func(string, time.Duration) error { return nil },
+		agentGet: func(string) (herdr.AgentInfo, error) {
+			return herdr.AgentInfo{
+				Kind:    "pi",
+				Status:  "idle",
+				Session: herdr.AgentSession{Agent: "pi", Kind: "path", Value: sess},
+			}, nil
+		},
+	}
+
+	err := agentWorkWith(ops, config.Automation{Name: "n", Agent: "pi"}).await(Session{PaneID: "p"}, time.Minute)
+	if err == nil || !strings.Contains(err.Error(), "provider disconnected") {
+		t.Fatalf("got %v, want aborted turn error", err)
+	}
+}
+
+func TestAwaitSucceedsWhenSessionRecoversAfterEarlierError(t *testing.T) {
+	sess := writeSessionJSONL(t,
+		`{"type":"message","id":"u1","message":{"role":"user","content":[{"type":"text","text":"go"}]}}`,
+		`{"type":"message","id":"a1","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"transient 503"}}`,
+		`{"type":"message","id":"a2","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop"}}`,
+	)
+	ops := &fakeOps{
+		agentWait: func(string, time.Duration) error { return nil },
+		agentGet: func(string) (herdr.AgentInfo, error) {
+			return herdr.AgentInfo{
+				Kind:    "pi",
+				Status:  "idle",
+				Session: herdr.AgentSession{Agent: "pi", Kind: "path", Value: sess},
+			}, nil
+		},
+	}
+
+	if err := agentWorkWith(ops, config.Automation{Name: "n", Agent: "pi"}).await(Session{PaneID: "p"}, time.Minute); err != nil {
+		t.Fatalf("recovered session must succeed, got %v", err)
+	}
+}
+
+func TestAwaitSucceedsOnNormalPiSessionEvenWhenPaneMentionsError(t *testing.T) {
+	sess := writeSessionJSONL(t,
+		`{"type":"message","id":"u1","message":{"role":"user","content":[{"type":"text","text":"diagnose"}]}}`,
+		`{"type":"message","id":"a1","message":{"role":"assistant","content":[{"type":"text","text":"Investigated Error: sample and fixed it."}],"stopReason":"stop"}}`,
+	)
+	ops := &fakeOps{
+		agentWait: func(string, time.Duration) error { return nil },
+		agentGet: func(string) (herdr.AgentInfo, error) {
+			return herdr.AgentInfo{
+				Kind:    "pi",
+				Status:  "idle",
+				Session: herdr.AgentSession{Agent: "pi", Kind: "path", Value: sess},
+			}, nil
+		},
+		paneRead: func(string, int) (string, error) {
+			return "Error: sample\n────────────────────────\n~/repo\n", nil
+		},
+	}
+
+	if err := agentWorkWith(ops, config.Automation{Name: "n", Agent: "pi"}).await(Session{PaneID: "p"}, time.Minute); err != nil {
+		t.Fatalf("structured stopReason=stop must not false-positive on pane text, got %v", err)
+	}
+}
+
+func TestAwaitFailsWhenIdleWithUserPromptAndNoAssistantResponse(t *testing.T) {
+	sess := writeSessionJSONL(t,
+		`{"type":"message","id":"u1","message":{"role":"user","content":[{"type":"text","text":"go"}]}}`,
+	)
+	ops := &fakeOps{
+		agentWait: func(string, time.Duration) error { return nil },
+		agentGet: func(string) (herdr.AgentInfo, error) {
+			return herdr.AgentInfo{
+				Kind:    "pi",
+				Status:  "idle",
+				Session: herdr.AgentSession{Agent: "pi", Kind: "path", Value: sess},
+			}, nil
+		},
+	}
+
+	err := agentWorkWith(ops, config.Automation{Name: "n", Agent: "pi"}).await(Session{PaneID: "p"}, time.Minute)
+	if err == nil || !strings.Contains(err.Error(), "without an assistant response") {
+		t.Fatalf("got %v, want missing assistant response error", err)
+	}
+}
+
+func TestAwaitAllowsBlockedAgentBeforeAssistantCompletes(t *testing.T) {
+	sess := writeSessionJSONL(t,
+		`{"type":"message","id":"u1","message":{"role":"user","content":[{"type":"text","text":"go"}]}}`,
+	)
+	ops := &fakeOps{
+		agentWait: func(string, time.Duration) error { return nil },
+		agentGet: func(string) (herdr.AgentInfo, error) {
+			return herdr.AgentInfo{
+				Kind:    "pi",
+				Status:  "blocked",
+				Session: herdr.AgentSession{Agent: "pi", Kind: "path", Value: sess},
+			}, nil
+		},
+	}
+
+	if err := agentWorkWith(ops, config.Automation{Name: "n", Agent: "pi"}).await(Session{PaneID: "p"}, time.Minute); err != nil {
+		t.Fatalf("blocked agent awaiting human input should stay settled, got %v", err)
+	}
+}
+
+func TestAwaitFailsWhenAgentStatusIsError(t *testing.T) {
+	ops := &fakeOps{
+		agentWait: func(string, time.Duration) error { return nil },
+		agentGet: func(string) (herdr.AgentInfo, error) {
+			return herdr.AgentInfo{Kind: "pi", Status: "error"}, nil
+		},
+	}
+
+	err := agentWorkWith(ops, config.Automation{Name: "n", Agent: "pi"}).await(Session{PaneID: "p"}, time.Minute)
+	if err == nil {
+		t.Fatal("want error status reported as failure")
+	}
+}
+
+func TestAwaitFallsBackToPaneErrorWhenNoSessionPath(t *testing.T) {
+	pane := strings.Join([]string{
+		"Working on cleanup...",
+		"",
+		"Error: ACP stalled for 5m with no output",
+		"",
+		"────────────────────────────────────────────────────────",
+		"",
+		"────────────────────────────────────────────────────────",
+		"~/repo • sess 01a28525",
+		"gemini-4-neon • high  Ctx 1.1%/1.0M",
+	}, "\n")
+	ops := &fakeOps{
+		agentWait: func(string, time.Duration) error { return nil },
+		agentGet:  func(string) (herdr.AgentInfo, error) { return herdr.AgentInfo{Kind: "pi", Status: "idle"}, nil },
+		paneRead:  func(string, int) (string, error) { return pane, nil },
+	}
+
+	err := agentWorkWith(ops, config.Automation{Name: "n", Agent: "pi"}).await(Session{PaneID: "p"}, time.Minute)
+	if err == nil || !strings.Contains(err.Error(), "ACP stalled for 5m with no output") {
+		t.Fatalf("got %v, want pane fallback to catch ACP stall error", err)
+	}
+}
+
+func TestAwaitPaneFallbackIgnoresErrorInEarlierToolOutput(t *testing.T) {
+	pane := strings.Join([]string{
+		"$ grep foo bar",
+		"Error: file not found",
+		"",
+		"Fixed the missing file and verified all tests pass.",
+		"",
+		"────────────────────────────────────────────────────────",
+		"",
+		"────────────────────────────────────────────────────────",
+		"~/repo",
+	}, "\n")
+	ops := &fakeOps{
+		agentWait: func(string, time.Duration) error { return nil },
+		agentGet:  func(string) (herdr.AgentInfo, error) { return herdr.AgentInfo{Kind: "claude", Status: "idle"}, nil },
+		paneRead:  func(string, int) (string, error) { return pane, nil },
+	}
+
+	if err := agentWorkWith(ops, config.Automation{Name: "n", Agent: "claude"}).await(Session{PaneID: "p"}, time.Minute); err != nil {
+		t.Fatalf("earlier tool error before clean final reply must not fail, got %v", err)
 	}
 }

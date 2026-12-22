@@ -113,3 +113,19 @@ func TestPaneRunShellQuotesCommandArgv(t *testing.T) {
 		t.Fatalf("args = %q, want %q", got, want)
 	}
 }
+
+func TestAgentGetDecodesStatusAndSessionPath(t *testing.T) {
+	args := fakeHerdr(t, `{"id":"cli:agent:get","result":{"agent":{"agent":"pi","agent_status":"idle","agent_session":{"agent":"pi","kind":"path","source":"herdr:pi","value":"/tmp/sess.jsonl"}}}}`)
+	info, err := (Client{}).AgentGet("w47:p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Kind != "pi" || info.Status != "idle" || info.Session.Kind != "path" || info.Session.Value != "/tmp/sess.jsonl" {
+		t.Fatalf("unexpected AgentInfo: %+v", info)
+	}
+	got := readArgs(t, args)
+	want := []string{"agent", "get", "w47:p1"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("args = %q, want %q", got, want)
+	}
+}

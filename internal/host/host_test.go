@@ -20,6 +20,7 @@ type fakeOps struct {
 	agentStart      func(name, kind, paneID string, args []string) error
 	agentSubmit     func(target, text string) error
 	submitPending   func(paneID string) error
+	agentGet        func(target string) (herdr.AgentInfo, error)
 	agentStatus     func(target string) (string, error)
 	agentWait       func(target string, d time.Duration) error
 	paneRun         func(paneID string, command ...string) error
@@ -94,6 +95,17 @@ func (f *fakeOps) AgentSubmitPending(paneID string) error {
 		return nil
 	}
 	return f.submitPending(paneID)
+}
+
+func (f *fakeOps) AgentGet(target string) (herdr.AgentInfo, error) {
+	if f.agentGet != nil {
+		return f.agentGet(target)
+	}
+	status, err := f.AgentStatus(target)
+	if err != nil {
+		return herdr.AgentInfo{}, err
+	}
+	return herdr.AgentInfo{Status: status}, nil
 }
 
 func (f *fakeOps) AgentStatus(target string) (string, error) {

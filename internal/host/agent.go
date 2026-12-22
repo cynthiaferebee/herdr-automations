@@ -1,9 +1,13 @@
 package host
 
 import (
+	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -214,7 +218,7 @@ func (w agentWork) await(s Session, timeout time.Duration) error {
 
 		err := w.ops.AgentWait(s.PaneID, slice)
 		if err == nil {
-			return nil
+			return w.settledOutcome(s)
 		}
 		if w.ops.HasCode(err, herdr.CodeAgentGone) {
 			return w.agentGoneOutcome(s)
@@ -254,4 +258,183 @@ func (w agentWork) agentGoneOutcome(s Session) error {
 		log.Printf("could not confirm why %s went silent (%v), recording it as cancelled", s.PaneID, err)
 		return ErrCancelled
 	}
+}
+
+// settledOutcome checks whether an agent that returned to idle actually
+// finished its turn rather than aborting or hitting a provider/ACP error.
+// Herdr's `agent wait` treats any return to idle as settled, so an assistant
+// stall (for example `ACP stalled for 5m with no output`) would otherwise be
+// recorded as `done` with no failure alert.
+func (w agentWork) settledOutcome(s Session) error {
+	info, err := w.ops.AgentGet(s.PaneID)
+	if err == nil {
+		if info.Status == "error" {
+			return fmt.Errorf("the agent reported an error")
+		}
+		if info.Session.Kind == "path" && info.Session.Value != "" {
+			sessionErr, sawUser, decided := inspectSessionFile(info.Session.Value)
+			if decided {
+				return sessionErr
+			}
+			if sawUser && info.Status != "blocked" {
+				if paneErr := w.paneError(s); paneErr != nil {
+					return paneErr
+				}
+				return fmt.Errorf("the agent returned to idle without an assistant response")
+			}
+		}
+	}
+	return w.paneError(s)
+}
+
+// inspectSessionFile reads a pi-style JSONL session transcript and reports the
+// outcome of the latest user turn. `decided` is true whenever an assistant
+// message was found for the latest turn (so callers do not fall back to noisy
+// terminal scraping when the transcript already gave a definitive verdict).
+func inspectSessionFile(path string) (err error, sawUser bool, decided bool) {
+	f, openErr := os.Open(path)
+	if openErr != nil {
+		return nil, false, false
+	}
+	defer f.Close()
+
+	type sessionEntry struct {
+		Type    string `json:"type"`
+		Message struct {
+			Role         string `json:"role"`
+			StopReason   string `json:"stopReason"`
+			ErrorMessage string `json:"errorMessage"`
+		} `json:"message"`
+	}
+
+	var hasAssistant bool
+	var lastStop, lastErr string
+
+	r := bufio.NewReader(f)
+	for {
+		line, readErr := r.ReadBytes('\n')
+		if len(line) > 0 {
+			var entry sessionEntry
+			if json.Unmarshal(line, &entry) == nil && entry.Type == "message" {
+				switch entry.Message.Role {
+				case "user":
+					sawUser = true
+					hasAssistant = false
+					lastStop = ""
+					lastErr = ""
+				case "assistant":
+					hasAssistant = true
+					lastStop = entry.Message.StopReason
+					lastErr = entry.Message.ErrorMessage
+				}
+			}
+		}
+		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				return nil, sawUser, false
+			}
+			break
+		}
+	}
+
+	if !hasAssistant {
+		return nil, sawUser, false
+	}
+	switch lastStop {
+	case "error":
+		msg := strings.TrimSpace(lastErr)
+		if msg == "" {
+			msg = "unknown error"
+		}
+		return fmt.Errorf("assistant error: %s", msg), sawUser, true
+	case "aborted":
+		msg := strings.TrimSpace(lastErr)
+		if msg == "" {
+			msg = "operation aborted"
+		}
+		return fmt.Errorf("assistant aborted: %s", msg), sawUser, true
+	default:
+		return nil, sawUser, true
+	}
+}
+
+func (w agentWork) paneError(s Session) error {
+	screen, err := w.ops.PaneRead(s.PaneID, 80)
+	if err != nil || strings.TrimSpace(screen) == "" {
+		return nil
+	}
+	return inspectPaneForError(screen)
+}
+
+// inspectPaneForError checks only the final output paragraph above an idle
+// agent's composer/footer chrome, so error text appearing earlier in tool logs
+// before a successful reply does not cause false positives.
+func inspectPaneForError(screen string) error {
+	lines := strings.Split(strings.ReplaceAll(screen, "\r\n", "\n"), "\n")
+	end := len(lines)
+
+	// Locate the bottom composer rule(s) (e.g. pi's horizontal `────` frame
+	// above the status footer) and restrict inspection to content above them.
+	bottomRule := -1
+	for i := len(lines) - 1; i >= 0 && i >= len(lines)-12; i-- {
+		if isHorizontalRule(lines[i]) {
+			bottomRule = i
+			break
+		}
+	}
+	if bottomRule >= 0 {
+		topRule := bottomRule
+		for i := bottomRule - 1; i >= 0 && i >= bottomRule-6; i-- {
+			if isHorizontalRule(lines[i]) {
+				topRule = i
+				break
+			}
+		}
+		end = topRule
+	}
+
+	// Skip trailing blank lines and collect the final contiguous non-empty
+	// paragraph (bounded so we never drift into earlier tool output).
+	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	start := end
+	for start > 0 && end-start < 6 && strings.TrimSpace(lines[start-1]) != "" {
+		start--
+	}
+
+	for _, raw := range lines[start:end] {
+		line := strings.TrimSpace(raw)
+		switch {
+		case strings.HasPrefix(line, "Error: "):
+			msg := strings.TrimSpace(strings.TrimPrefix(line, "Error: "))
+			if msg == "" {
+				msg = "unknown error"
+			}
+			return fmt.Errorf("agent error: %s", msg)
+		case line == "Operation aborted":
+			return fmt.Errorf("agent aborted: Operation aborted")
+		case strings.HasPrefix(line, "ACP stalled for "),
+			strings.HasPrefix(line, "ACP model selection failed:"):
+			return fmt.Errorf("agent error: %s", line)
+		}
+	}
+	return nil
+}
+
+func isHorizontalRule(line string) bool {
+	s := strings.TrimSpace(line)
+	if s == "" {
+		return false
+	}
+	count := 0
+	for _, r := range s {
+		switch r {
+		case '─', '━', '═':
+			count++
+		default:
+			return false
+		}
+	}
+	return count >= 8
 }

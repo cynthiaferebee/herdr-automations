@@ -19,6 +19,7 @@ type ops interface {
 	AgentStart(name, kind, paneID string, extraArgs []string) error
 	AgentSubmit(target, text string) error
 	AgentSubmitPending(paneID string) error
+	AgentGet(target string) (herdr.AgentInfo, error)
 	AgentStatus(target string) (string, error)
 	AgentWait(target string, timeout time.Duration) error
 

@@ -256,17 +256,40 @@ func (c Client) AgentSubmit(target, text string) error {
 		"--timeout", "30000")
 }
 
-// AgentStatus reports the agent's current state: idle, working, blocked…
-func (c Client) AgentStatus(target string) (string, error) {
+// AgentSession describes the backing session file or ID Herdr knows for an
+// agent (for example pi's JSONL transcript path).
+type AgentSession struct {
+	Agent  string `json:"agent"`
+	Kind   string `json:"kind"`
+	Source string `json:"source"`
+	Value  string `json:"value"`
+}
+
+// AgentInfo is the snapshot `herdr agent get` returns for a live agent pane.
+type AgentInfo struct {
+	Kind    string       `json:"agent"`
+	Status  string       `json:"agent_status"`
+	Session AgentSession `json:"agent_session"`
+}
+
+// AgentGet returns the agent's live status and session metadata.
+func (c Client) AgentGet(target string) (AgentInfo, error) {
 	var res struct {
-		Agent struct {
-			AgentStatus string `json:"agent_status"`
-		} `json:"agent"`
+		Agent AgentInfo `json:"agent"`
 	}
 	if err := c.run(&res, "agent", "get", target); err != nil {
+		return AgentInfo{}, err
+	}
+	return res.Agent, nil
+}
+
+// AgentStatus reports the agent's current state: idle, working, blocked…
+func (c Client) AgentStatus(target string) (string, error) {
+	info, err := c.AgentGet(target)
+	if err != nil {
 		return "", err
 	}
-	return res.Agent.AgentStatus, nil
+	return info.Status, nil
 }
 
 // AgentSubmitPending presses Enter on the pane, submitting anything already
